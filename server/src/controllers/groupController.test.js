@@ -102,6 +102,23 @@ describe("POST /api/groups", () => {
     expect(selectedFields).toEqual({ id: true, name: true, username: true });
   });
 
+  // A group a demo visitor makes is part of their throwaway sandbox. Without
+  // the flag it looked like a real group: it escaped the cleanup sweep (so
+  // deleting its owner hit a foreign key and broke the demo for everyone) and
+  // it counted towards the admin totals.
+  test("marks a group created by a demo visitor as demo, and an ordinary one as not", async () => {
+    prisma.user.findMany.mockResolvedValue([]);
+    prisma.group.create.mockResolvedValue({ id: 10, name: "Trip", members: [] });
+
+    prisma.user.findUnique.mockResolvedValue({ tokenVersion: 0, isDemo: true });
+    await request(app).post("/api/groups").set(AUTH).send({ name: "Mine" });
+    expect(prisma.group.create.mock.calls[0][0].data.isDemo).toBe(true);
+
+    prisma.user.findUnique.mockResolvedValue({ tokenVersion: 0, isDemo: false });
+    await request(app).post("/api/groups").set(AUTH).send({ name: "Real" });
+    expect(prisma.group.create.mock.calls[1][0].data.isDemo).toBe(false);
+  });
+
   test("reports an identifier that doesn't match any registered user's email or username", async () => {
     prisma.user.findMany.mockResolvedValue([]);
     prisma.group.create.mockResolvedValue({ id: 10, name: "Trip", members: [] });

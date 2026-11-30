@@ -395,6 +395,22 @@ test("trying the demo drops a fresh visitor straight onto a seeded dashboard", a
   await expect(page.getByText(/confirm your email address to unlock/i)).toBeVisible();
 });
 
+// The dashboard's own "Create" box is what took the demo down in production:
+// a group a visitor makes themselves belongs to their throwaway account, and
+// once that expired the leftover group blocked the cleanup for everyone after.
+// The cleanup itself is covered against a real database; this proves a demo
+// visitor can still make a group of their own through the real UI.
+test("a demo visitor can create their own group", async ({ page }) => {
+  await page.goto("/login");
+  await page.getByRole("button", { name: /try the demo/i }).click();
+  await page.waitForURL("/");
+
+  await page.getByPlaceholder("New group name").fill("My own group");
+  await page.getByRole("button", { name: "Create" }).click();
+
+  await expect(page.getByRole("link", { name: /My own group/ })).toBeVisible();
+});
+
 // Two clicks from two independent browser contexts (simulating two visitors
 // arriving around the same time) must not end up sharing a sandbox - each
 // gets its own co-members and its own group, per demoSeedService.js.

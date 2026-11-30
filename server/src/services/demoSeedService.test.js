@@ -1,6 +1,6 @@
 jest.mock("../config/prisma", () => ({
   group: { findMany: jest.fn(), deleteMany: jest.fn() },
-  user: { create: jest.fn(), deleteMany: jest.fn() },
+  user: { create: jest.fn(), findMany: jest.fn(), deleteMany: jest.fn() },
   expense: { deleteMany: jest.fn() },
   expenseSplit: { deleteMany: jest.fn() },
   settlement: { deleteMany: jest.fn() },
@@ -13,10 +13,12 @@ const { createDemoAccount, cleanupExpiredDemoAccounts } = require("./demoSeedSer
 beforeEach(() => {
   jest.clearAllMocks();
   prisma.group.findMany.mockResolvedValue([]);
+  prisma.user.findMany.mockResolvedValue([]);
 });
 
 describe("cleanupExpiredDemoAccounts", () => {
-  test("deletes children before the group, then expired users, all scoped to isDemo", async () => {
+  test("deletes children before the group, then the users, all scoped to isDemo", async () => {
+    prisma.user.findMany.mockResolvedValue([{ id: 1 }, { id: 2 }]);
     prisma.group.findMany.mockResolvedValue([{ id: 10 }, { id: 11 }]);
     const order = [];
     for (const [name, mock] of [
@@ -34,7 +36,7 @@ describe("cleanupExpiredDemoAccounts", () => {
 
     await cleanupExpiredDemoAccounts();
 
-    expect(prisma.group.findMany).toHaveBeenCalledWith(
+    expect(prisma.user.findMany).toHaveBeenCalledWith(
       expect.objectContaining({ where: expect.objectContaining({ isDemo: true }) })
     );
     expect(prisma.expenseSplit.deleteMany).toHaveBeenCalledWith({
@@ -43,26 +45,63 @@ describe("cleanupExpiredDemoAccounts", () => {
     expect(prisma.expense.deleteMany).toHaveBeenCalledWith({ where: { groupId: { in: [10, 11] } } });
     expect(prisma.settlement.deleteMany).toHaveBeenCalledWith({ where: { groupId: { in: [10, 11] } } });
     expect(prisma.group.deleteMany).toHaveBeenCalledWith({ where: { id: { in: [10, 11] } } });
-    expect(prisma.user.deleteMany).toHaveBeenCalledWith(
-      expect.objectContaining({ where: expect.objectContaining({ isDemo: true }) })
-    );
-    // Children (splits, expenses, settlements) and the group they belong to
-    // must all go before the users deleteMany - Group.owner/Expense.payer/
-    // ExpenseSplit.user/Settlement.from/to are Restrict, not Cascade.
+    // Children and the group must all go before the users - Group.owner/
+    // Expense.payer/ExpenseSplit.user/Settlement.from/to are Restrict.
     expect(order).toEqual(["expenseSplit", "expense", "settlement", "group", "user"]);
   });
 
-  test("still sweeps expired users when there are no expired groups", async () => {
-    prisma.group.findMany.mockResolvedValue([]);
+  // The bug that took the demo down: a visitor made a group of their own,
+  // which was not flagged isDemo, so the sweep skipped it and the owner's
+  // deletion then hit a foreign key - for every later visitor.
+  test("sweeps groups owned by an expired demo user even when the group is not flagged", async () => {
+    prisma.user.findMany.mockResolvedValue([{ id: 7 }, { id: 8 }]);
 
+    await cleanupExpiredDemoAccounts();
+
+    const where = prisma.group.findMany.mock.calls[0][0].where;
+    expect(where.OR).toEqual(
+      expect.arrayContaining([
+        { isDemo: true, createdAt: { lt: expect.any(Date) } },
+        { createdBy: { in: [7, 8] } },
+      ])
+    );
+  });
+
+  test("only deletes users nothing still references, so it can never throw on a foreign key", async () => {
+    prisma.user.findMany.mockResolvedValue([{ id: 7 }]);
+
+    await cleanupExpiredDemoAccounts();
+
+    expect(prisma.user.deleteMany).toHaveBeenCalledWith({
+      where: {
+        id: { in: [7] },
+        isDemo: true,
+        groupsOwned: { none: {} },
+        expensesPaid: { none: {} },
+        splits: { none: {} },
+        settlementsFrom: { none: {} },
+        settlementsTo: { none: {} },
+      },
+    });
+  });
+
+  test("does nothing destructive when there is nothing expired", async () => {
     await cleanupExpiredDemoAccounts();
 
     expect(prisma.expenseSplit.deleteMany).not.toHaveBeenCalled();
     expect(prisma.expense.deleteMany).not.toHaveBeenCalled();
     expect(prisma.settlement.deleteMany).not.toHaveBeenCalled();
     expect(prisma.group.deleteMany).not.toHaveBeenCalled();
-    // Co-members never own a group, so they're only ever reached here.
-    expect(prisma.user.deleteMany).toHaveBeenCalled();
+    expect(prisma.user.deleteMany).not.toHaveBeenCalled();
+  });
+
+  test("still removes expired groups when no demo user has expired", async () => {
+    prisma.group.findMany.mockResolvedValue([{ id: 3 }]);
+
+    await cleanupExpiredDemoAccounts();
+
+    expect(prisma.group.deleteMany).toHaveBeenCalledWith({ where: { id: { in: [3] } } });
+    expect(prisma.user.deleteMany).not.toHaveBeenCalled();
   });
 });
 
@@ -85,7 +124,17 @@ describe("createDemoAccount", () => {
 
   test("cleans up expired sandboxes before creating a new one", async () => {
     await createDemoAccount();
-    expect(prisma.group.findMany).toHaveBeenCalled(); // the first step of cleanupExpiredDemoAccounts
+    expect(prisma.user.findMany).toHaveBeenCalled(); // the first step of cleanupExpiredDemoAccounts
+  });
+
+  // Cleanup is housekeeping for the next visitor. It used to run unguarded,
+  // so one account it could not delete returned a 500 to everybody after.
+  test("still creates the sandbox when cleanup fails", async () => {
+    prisma.user.findMany.mockRejectedValue(new Error("Foreign key constraint violated"));
+
+    const user = await createDemoAccount();
+
+    expect(user.name).toBe("Demo User");
   });
 
   test("creates three isDemo users with distinct usernames and emails", async () => {

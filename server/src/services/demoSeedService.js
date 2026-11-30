@@ -2,6 +2,7 @@ const bcrypt = require("bcrypt");
 const crypto = require("crypto");
 const prisma = require("../config/prisma");
 const { splitEvenly } = require("../utils/money");
+const { logSecurityEvent } = require("./securityLog");
 
 // Backs "Try the demo" - a fresh, isolated sandbox account created on the
 // spot rather than one fixed shared login. A shared demo account means
@@ -44,18 +45,37 @@ function randomSuffix() {
   return crypto.randomBytes(4).toString("hex");
 }
 
-// Deletes every demo User/Group older than MAX_AGE_MS, in dependency order
-// (children before parents) - User/Group rows the rest of the schema does
-// NOT cascade-delete for (Group.owner, Expense.payer, ExpenseSplit.user,
-// Settlement.from/to are all onDelete: Restrict by default, unlike
-// GroupMember, which does cascade). Every query below filters on isDemo, so
-// a bug elsewhere in the app can't make this reach a real account's data -
-// there is no join or derived condition to get subtly wrong.
+// Deletes every expired demo sandbox, in dependency order (children before
+// parents) - Group.owner, Expense.payer, ExpenseSplit.user and
+// Settlement.from/to are all onDelete: Restrict, unlike GroupMember, which
+// cascades.
+//
+// A sandbox is not only what createDemoAccount seeded. A visitor can create
+// groups of their own, and those belong to the same throwaway account, so the
+// group sweep is derived from the expired demo users as well as from the
+// isDemo flag: groups made before createGroup started copying the flag are
+// still caught, and a stray one can no longer block its owner's deletion.
+// Every id fed to a delete here comes from an isDemo user or an isDemo group,
+// never from a join that could widen to a real account.
+//
+// Users are only removed once nothing references them. One that still does
+// (a real person added a demo account to their own group, say) is left alone
+// rather than throwing - deleting it would mean deleting rows in a real
+// group - and is simply retried on a later sweep.
 async function cleanupExpiredDemoAccounts() {
   const cutoff = new Date(Date.now() - MAX_AGE_MS);
 
-  const expiredGroups = await prisma.group.findMany({
+  const expiredUsers = await prisma.user.findMany({
     where: { isDemo: true, createdAt: { lt: cutoff } },
+    select: { id: true },
+  });
+  const userIds = expiredUsers.map((u) => u.id);
+
+  const groupConditions = [{ isDemo: true, createdAt: { lt: cutoff } }];
+  if (userIds.length > 0) groupConditions.push({ createdBy: { in: userIds } });
+
+  const expiredGroups = await prisma.group.findMany({
+    where: { OR: groupConditions },
     select: { id: true },
   });
   const groupIds = expiredGroups.map((g) => g.id);
@@ -68,11 +88,19 @@ async function cleanupExpiredDemoAccounts() {
     await prisma.group.deleteMany({ where: { id: { in: groupIds } } });
   }
 
-  // Deleted independently of the group sweep above (not "the owner of one
-  // of those groups"): a synthetic co-member never owns a group, so it
-  // would never be reached by a groupIds-based query, only by its own
-  // isDemo flag and age.
-  await prisma.user.deleteMany({ where: { isDemo: true, createdAt: { lt: cutoff } } });
+  if (userIds.length > 0) {
+    await prisma.user.deleteMany({
+      where: {
+        id: { in: userIds },
+        isDemo: true,
+        groupsOwned: { none: {} },
+        expensesPaid: { none: {} },
+        splits: { none: {} },
+        settlementsFrom: { none: {} },
+        settlementsTo: { none: {} },
+      },
+    });
+  }
 }
 
 // A password nobody needs to know: this account is only ever reached by
@@ -119,7 +147,15 @@ function daysAgo(n) {
  *   the one the caller should log in (setAuthCookie), never the co-members.
  */
 async function createDemoAccount() {
-  await cleanupExpiredDemoAccounts();
+  // Housekeeping for the next visitor, not part of creating this one: if it
+  // fails the demo must still work. Cleanup used to run unguarded, so a
+  // single expired account it could not delete returned a 500 to every
+  // later visitor until someone fixed it by hand.
+  try {
+    await cleanupExpiredDemoAccounts();
+  } catch (err) {
+    logSecurityEvent("demo.cleanup_failed", { message: err.message });
+  }
 
   // Prisma's interactive transaction form (a callback, not the `[...]`
   // batch array used elsewhere in this codebase) - needed because each

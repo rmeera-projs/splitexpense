@@ -28,7 +28,7 @@ async function requireAuth(req, res, next) {
 
     const user = await prisma.user.findUnique({
       where: { id: payload.userId },
-      select: { tokenVersion: true, isAdmin: true, emailVerifiedAt: true },
+      select: { tokenVersion: true, isAdmin: true, emailVerifiedAt: true, isDemo: true },
     });
     if (!user || user.tokenVersion !== payload.tokenVersion) {
       // A signature that verified against a real JWT_SECRET, for a user
@@ -49,6 +49,10 @@ async function requireAuth(req, res, next) {
     // whenever the 7-day session happens to be reissued. Same query as the
     // tokenVersion check above, so it costs nothing extra.
     req.emailVerified = Boolean(user.emailVerifiedAt);
+    // Lets anything a demo visitor creates inherit the demo flag (see
+    // createGroup) so it is cleaned up and kept out of the admin totals
+    // with the rest of their sandbox, instead of orphaning it.
+    req.isDemo = Boolean(user.isDemo);
     next();
   } catch (err) {
     // jwt.verify threw: a malformed, expired, or wrong-signature token.

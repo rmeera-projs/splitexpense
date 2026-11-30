@@ -23,7 +23,14 @@ for what's next.
   The admin dashboard's platform-wide counts and recent-activity lists
   (`adminController.js`) exclude `isDemo` data too - without that, one demo
   click would count as real growth in the totals, and could knock an
-  actual recent signup off the bottom of a 5-row "recent users" list
+  actual recent signup off the bottom of a 5-row "recent users" list.
+  Groups a visitor creates themselves inherit the flag too (`requireAuth` carries
+  it, `createGroup` copies it): they originally didn't, so once the account
+  expired the leftover group blocked its owner's deletion, and because
+  cleanup runs first on every request that single row returned a 500 to every
+  later visitor. Cleanup now also derives its group sweep from the expired
+  owners (clearing rows already in production), deletes only accounts nothing
+  still references, and can no longer take the demo down if it does fail
 - [x] Receipt scanning, stage two: splitting by item - when a scan reads the
   individual lines, a splitter opens showing each item with a checkbox per
   person (everyone ticked by default, since "shared" is right more often than

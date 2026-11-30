@@ -51,6 +51,10 @@ async function createGroup(req, res, next) {
       data: {
         name,
         createdBy: req.userId,
+        // A group made by a demo visitor is part of their sandbox: without
+        // this it looks like any real group, escapes the cleanup sweep, and
+        // its owner then cannot be deleted (Group.owner is Restrict).
+        isDemo: req.isDemo,
         members: {
           create: [
             { userId: req.userId },
